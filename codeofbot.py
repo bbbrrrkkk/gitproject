@@ -1,3 +1,5 @@
+!sudo -u postgres psql -c "DROP DATABASE IF EXISTS universitydb;"
+
 # 1. Установка и запуск PostgreSQL
 !sudo apt-get -y -qq update
 !sudo apt-get -y -qq install postgresql
@@ -5,8 +7,8 @@
 !sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'BDPASSWORD';"
 !sudo -u postgres psql -c "CREATE DATABASE universitydb;"
 
-!gdown --id E<8Ti(Z*If7#6y<<A?UTZR.7f07$BMuMF -O /content/my_dump2.sql
-!PGPASSWORD='BDPASSWORD' psql -h localhost -U postgres -d universitydb -f /content/my_dump2.sql
+!gdown --id 1flT-g_bIRPpxUW7Bb8ztqD_Td-wFcA5u -O /content/mydump.sql
+!PGPASSWORD='BDPASSWORD' psql -h localhost -U postgres -d universitydb -f /content/mydump.sql
 
 import psycopg2
 from psycopg2.extras import DictCursor
@@ -23,7 +25,7 @@ from psycopg2.extras import DictCursor
 
 conn = psycopg2.connect(
     host="localhost", database="universitydb",
-    user="postgres", password="BDPASSWORD", port="5432",
+    user="postgres", password="BDPASSWORDf", port="5432",
     cursor_factory=DictCursor
 )
 cur = conn.cursor()
@@ -72,7 +74,7 @@ conn = psycopg2.connect(
 cur = conn.cursor()
 
 # Выводим все факультеты
-cur.execute("SELECT * FROM faculties ORDER BY id;")
+cur.execute("SELECT * FROM subjects ORDER BY id;")
 rows = cur.fetchall()
 
 print(f"Факультетов в таблице: {len(rows)}\n")
@@ -528,7 +530,7 @@ def cmd_list_subjects(vk_id):
         JOIN group_subjects gs ON s.id = gs.subject_id
         JOIN users u ON gs.group_id = u.group_id
         WHERE CAST(u.vk_user_id AS TEXT) = %s
-        ORDER BY s.name;
+        ORDER BY s.code::int;
     ''', (str(vk_id),))
 
     rows = cursor.fetchall()
@@ -622,132 +624,428 @@ def cmd_set_settings(vk_id, setting_type, value):
     conn.close()
     return msg
 
+import json
+import os
+from datetime import datetime, timedelta
+from google.colab import userdata
+
+
 import vk_api
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
+from vk_api.keyboard import VkKeyboard, VkKeyboardColor as C
+from vk_api.utils import get_random_id
+
+# Если бэкенд в отдельном файле backend.py:
+# from backend import *
+# В Colab просто сначала запустите ячейку с бэкендом.
 
 # ============================================================
-# НАСТРОЙКИ ВК
+# НАСТРОЙКИ
 # ============================================================
-VK_TOKEN = "gYu]>;!}*hN\vT6%PnpcsECsRo)P(NaeI<3CmG*Ief(>!Z.2ZZ1uOp%F+,B@gG{YgYu]>;!}*hN\vT6%PnpcsECsRo)P(NaeI<3CmG*Ief(>!Z.2ZZ1uOp%F+,B@gG{YgYu]>;!}*hN\vT6%PnpcsECsRo)P(NaeI<3CmG*Ief(>!Z.2ZZ1uOp%F+,B@gG{Y"
-GROUP_ID = 242944173  # Настоящий цифровой ID вашей группы
+# В Colab: os.environ["VK_TOKEN"] = "новый_токен"  (в отдельной ячейке, не храните в коде)
+os.environ["VK_TOKEN"] = userdata.get("VK_TOKEN")
+VK_TOKEN = os.environ["VK_TOKEN"]
+GROUP_ID = 242944173
 
-try:
-    vk_session = vk_api.VkApi(token=VK_TOKEN)
-    vk = vk_session.get_api()
-    longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-    print("🚀 Финальная сборка бота запущена. Все системы бэкенда активны!")
-except Exception as e:
-    print(f"🛑 Ошибка инициализации ВК: {e}")
+vk_session = vk_api.VkApi(token=VK_TOKEN)
+vk = vk_session.get_api()
+longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
 
-# Бесконечный цикл прослушивания событий
-for event in longpoll.listen():
-    if event.type == VkBotEventType.MESSAGE_NEW:
-        text = event.message.text.strip()
-        vk_id = event.message.from_id
+states = {}    # vk_id -> {"step": ..., ...}  (пошаговый ввод текста)
+known = set()  # кто уже зарегистрирован в этом запуске
 
-        # Разбиваем строку на аргументы
-        args = text.split()
-        if not args:
-            continue
 
-        # Выделяем саму команду (первое слово) в нижнем регистре
-        command = args[0].lower()
+# ============================================================
+# КЛАВИАТУРЫ
+# ============================================================
+def btn(label, color=C.SECONDARY, **payload):
+    return (label[:40], color, payload)
 
-        # Переменная для ответа бэкенда
-        res = ""
 
-        # 1. БАЗОВЫЕ КОМАНДЫ
-        if command == "/start":
-            res = cmd_start(vk_id)
-        elif command == "/help":
-            res = cmd_help()
+def build(rows):
+    kb = VkKeyboard(one_time=False)
+    for i, row in enumerate(rows):
+        if i:
+            kb.add_line()
+        for label, color, payload in row:
+            kb.add_button(label, color=color, payload=payload)
+    return kb.get_keyboard()
 
-        # 2. НАСТРОЙКИ И ГРУППЫ
-        elif command == "/group":
-            if len(args) < 3:
-                res = "⚠️ Формат: /group <Факультет> <Группа>"
-            else:
-                res = cmd_group(vk_id, args[1], args[2])
-        elif command == "/notify":
-            if len(args) < 2:
-                res = "⚠️ Формат: /notify on или /notify off"
-            else:
-                res = cmd_set_settings(vk_id, 'notify', args[1])
-        elif command == "/interval":
-            if len(args) < 2:
-                res = "⚠️ Формат: /interval 2h или /interval 1d"
-            else:
-                res = cmd_set_settings(vk_id, 'interval', args[1])
-        elif command == "/timezone":
-            if len(args) < 2:
-                res = "⚠️ Формат: /timezone Asia/Tomsk"
-            else:
-                res = cmd_set_settings(vk_id, 'timezone', args[1])
 
-        # 3. ДЕДЛАЙНЫ
-        elif command == "/add":
-            parsed = text.split(maxsplit=3)
-            if len(parsed) < 4:
-                res = "⚠️ Формат: /add <КОД_ПРЕДМЕТА> <ГГГГ-ММ-ДД> <НАЗВАНИЕ>"
-            else:
-                res = cmd_add_deadline(vk_id, parsed[1], parsed[2], parsed[3])
-        elif command == "/list":
-            sub_code = args[1] if len(args) > 1 else None
-            res = cmd_list_deadlines(vk_id, sub_code)
-        elif command == "/done":
-            if len(args) < 2:
-                res = "⚠️ Укажите ID: /done <id>"
-            else:
-                res = cmd_change_status(vk_id, int(args[1]), 'completed')
-        elif command == "/cancel":
-            if len(args) < 2:
-                res = "⚠️ Укажите ID: /cancel <id>"
-            else:
-                res = cmd_change_status(vk_id, int(args[1]), 'cancelled')
-        elif command == "/edit":
-            parsed = text.split(maxsplit=3)
-            if len(parsed) < 4:
-                res = "⚠️ Формат: /edit <id> <title|description|date> <новое_значение>"
-            else:
-                res = cmd_edit_deadline(vk_id, int(parsed[1]), parsed[2].lower(), parsed[3])
-        elif command == "/soon":
-            res = cmd_soon_or_overdue(vk_id, 'soon')
-        elif command == "/overdue":
-            res = cmd_soon_or_overdue(vk_id, 'overdue')
+MENU_BTN = btn("🏠 Меню", C.PRIMARY, a="menu")
 
-        # 4. НАПОМИНАНИЯ
-        elif command == "/remind":
-            if len(args) < 3:
-                res = "⚠️ Формат: /remind <id_дедлайна> <время>"
-            else:
-                res = cmd_add_remind(vk_id, int(args[1]), args[2])
-        elif command == "/reminds":
-            if len(args) < 2:
-                res = "⚠️ Формат: /reminds <id_дедлайна>"
-            else:
-                res = cmd_list_reminds(vk_id, int(args[1]))
-        elif command == "/unremind":
-            if len(args) < 2:
-                res = "⚠️ Формат: /unremind <id_напоминания>"
-            else:
-                res = cmd_unremind(vk_id, int(args[1]))
+MENU = [
+    [btn("📅 Мои дедлайны", C.PRIMARY, a="list"), btn("➕ Добавить", C.POSITIVE, a="add")],
+    [btn("⏳ Скоро", a="soon"), btn("🚨 Просроченные", C.NEGATIVE, a="overdue")],
+    [btn("📚 Предметы", a="subjects"), btn("⚙️ Настройки", a="settings")],
+    [btn("📖 Помощь", a="help")],
+]
 
-        # 5. ПРЕДМЕТЫ
-        elif command == "/add_subject":
-            parsed = text.split(maxsplit=3)
-            if len(parsed) < 2:
-                res = "⚠️ Формат: /add_subject <Название> [Код] [Преподаватель]"
-            else:
-                name = parsed[1]
-                code = parsed[2] if len(parsed) > 2 else None
-                teacher = parsed[3] if len(parsed) > 3 else None
-                res = cmd_add_subject(vk_id, name, code, teacher)
-        elif command == "/subjects":
-            res = cmd_list_subjects(vk_id)
 
+def send(uid, text, rows=None):
+    vk.messages.send(
+        user_id=uid, message=text, random_id=get_random_id(),
+        keyboard=build(rows if rows is not None else MENU),
+    )
+
+
+def pairs(buttons, per_row=2):
+    return [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
+
+
+# ============================================================
+# ДОП. ЗАПРОСЫ К БД (для построения кнопок)
+# ============================================================
+def db_deadlines(vk_id, limit=8):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT d.id, s.code, d.title FROM deadlines d
+        JOIN users u ON d.user_id = u.id
+        JOIN subjects s ON d.subject_id = s.id
+        WHERE CAST(u.vk_user_id AS TEXT) = %s AND d.status = 'active'
+        ORDER BY d.deadline_at ASC LIMIT %s;
+    ''', (str(vk_id), limit))
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
+
+
+def db_subjects(vk_id, limit=20):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT s.code, s.name FROM subjects s
+        JOIN group_subjects gs ON s.id = gs.subject_id
+        JOIN users u ON gs.group_id = u.group_id
+        WHERE CAST(u.vk_user_id AS TEXT) = %s
+        ORDER BY s.code::int LIMIT %s;
+    ''', (str(vk_id), limit))
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
+
+
+def db_reminders(vk_id, deadline_id):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT r.id, r.minutes_before FROM reminders r
+        JOIN deadlines d ON r.deadline_id = d.id
+        JOIN users u ON d.user_id = u.id
+        WHERE d.id = %s AND CAST(u.vk_user_id AS TEXT) = %s
+        ORDER BY r.minutes_before;
+    ''', (deadline_id, str(vk_id)))
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
+
+
+# ============================================================
+# ЭКРАНЫ
+# ============================================================
+HELP_TEXT = (
+    "📖 Как пользоваться ботом:\n\n"
+    "📅 Мои дедлайны — список; нажмите на дедлайн, чтобы отметить выполненным, "
+    "отменить, изменить или настроить напоминания.\n"
+    "➕ Добавить — выберите предмет, дату и введите название.\n"
+    "⏳ Скоро / 🚨 Просроченные — ближайшие 7 дней и хвосты.\n"
+    "📚 Предметы — предметы группы и добавление нового.\n"
+    "⚙️ Настройки — уведомления, интервал напоминаний, часовой пояс, группа.\n\n"
+    "Если бот ждёт от вас текст, просто напишите его. Кнопка «Меню» отменяет ввод."
+)
+
+
+def screen_deadline(uid, did):
+    send(uid, f"Дедлайн ID {did}. Что сделать?", [
+        [btn("✅ Выполнено", C.POSITIVE, a="done", id=did),
+         btn("❌ Отменить", C.NEGATIVE, a="cancel", id=did)],
+        [btn("✏️ Изменить", a="edit", id=did),
+         btn("⏰ Напоминания", a="reminds", id=did)],
+        [btn("⬅️ К списку", a="list"), MENU_BTN],
+    ])
+
+
+def screen_reminds(uid, did):
+    text = cmd_list_reminds(uid, did)
+    rows = [[btn(f"🗑 #{r['id']} (за {r['minutes_before']} мин)", C.NEGATIVE, a="unrem", id=r["id"], d=did)]
+            for r in db_reminders(uid, did)[:6]]
+    rows.append([btn("➕ Добавить", C.POSITIVE, a="addrem", id=did)])
+    rows.append([btn("⬅️ Назад", a="dl", id=did), MENU_BTN])
+    send(uid, text, rows)
+
+
+def screen_settings(uid):
+    send(uid, "⚙️ Настройки:", [
+        [btn("🔔 Уведомления: вкл", C.POSITIVE, a="notify", v="on"),
+         btn("🔕 Уведомления: выкл", C.NEGATIVE, a="notify", v="off")],
+        [btn("⏱ Интервал напоминаний", a="interval"), btn("🌍 Часовой пояс", a="tz")],
+        [btn("🎓 Сменить группу", a="group")],
+        [MENU_BTN],
+    ])
+
+
+# ============================================================
+# ОБРАБОТКА НАЖАТИЙ КНОПОК
+# ============================================================
+FLOW_ACTIONS = {"date", "skip"}  # эти действия продолжают начатый диалог
+
+
+def handle_payload(uid, p):
+    a = p.get("a")
+    if a not in FLOW_ACTIONS:
+        states.pop(uid, None)
+
+    if a == "menu":
+        send(uid, "Главное меню:")
+
+    elif a == "help":
+        send(uid, HELP_TEXT)
+
+    # ---- дедлайны ----
+    elif a == "list":
+        rows = db_deadlines(uid)
+        text = cmd_list_deadlines(uid)
+        kb_rows = pairs([btn(f"ID{r['id']} {r['title']}"[:40], a="dl", id=r["id"]) for r in rows])
+        kb_rows.append([MENU_BTN])
+        send(uid, text + ("\nНажмите на дедлайн для действий 👇" if rows else ""), kb_rows)
+
+    elif a == "dl":
+        screen_deadline(uid, p["id"])
+
+    elif a == "done":
+        send(uid, cmd_change_status(uid, p["id"], "completed"))
+
+    elif a == "cancel":
+        send(uid, cmd_change_status(uid, p["id"], "cancelled"))
+
+    elif a == "soon":
+        send(uid, cmd_soon_or_overdue(uid, "soon"))
+
+    elif a == "overdue":
+        send(uid, cmd_soon_or_overdue(uid, "overdue"))
+
+    elif a == "edit":
+        did = p["id"]
+        send(uid, "Что изменить?", [
+            [btn("Название", a="editf", id=did, f="title"),
+             btn("Описание", a="editf", id=did, f="description")],
+            [btn("Дату", a="editf", id=did, f="date")],
+            [btn("⬅️ Назад", a="dl", id=did), MENU_BTN],
+        ])
+
+    elif a == "editf":
+        states[uid] = {"step": "edit_value", "id": p["id"], "field": p["f"]}
+        hint = " (формат ГГГГ-ММ-ДД)" if p["f"] == "date" else ""
+        send(uid, f"Введите новое значение{hint}:", [[MENU_BTN]])
+
+    # ---- добавление дедлайна ----
+    elif a == "add":
+        subs = db_subjects(uid)
+        if not subs:
+            send(uid, "📚 У вашей группы пока нет предметов. Сначала добавьте предмет "
+                      "(и убедитесь, что указана группа).",
+                 [[btn("➕ Добавить предмет", C.POSITIVE, a="addsubj")],
+                  [btn("🎓 Указать группу", a="group")], [MENU_BTN]])
         else:
-            continue
+            kb_rows = pairs([btn(f"{s['name']}"[:40], a="subj", c=s["code"]) for s in subs])
+            kb_rows.append([MENU_BTN])
+            send(uid, "Выберите предмет:", kb_rows)
 
-        # Отправляем сформированный бэкендом ответ пользователю в ЛС
-        if res:
-            vk.messages.send(user_id=vk_id, message=res, random_id=0)
+    elif a == "subj":
+        states[uid] = {"step": "add_date", "code": p["c"]}
+        today = datetime.now().date()
+        opts = [("Завтра", 1), ("Через 3 дня", 3), ("Через неделю", 7), ("Через 2 недели", 14)]
+        kb_rows = pairs([btn(l, a="date", v=(today + timedelta(days=d)).isoformat()) for l, d in opts])
+        kb_rows.append([MENU_BTN])
+        send(uid, "Выберите срок кнопкой или напишите дату в формате ГГГГ-ММ-ДД:", kb_rows)
+
+    elif a == "date":
+        st = states.get(uid)
+        if not st or st.get("step") != "add_date":
+            send(uid, "Сначала выберите предмет.", [[btn("➕ Добавить", a="add")], [MENU_BTN]])
+        else:
+            st.update(step="add_title", date=p["v"])
+            send(uid, f"Срок: {p['v']}. Теперь напишите название дедлайна:", [[MENU_BTN]])
+
+    # ---- напоминания ----
+    elif a == "reminds":
+        screen_reminds(uid, p["id"])
+
+    elif a == "addrem":
+        did = p["id"]
+        opts = [("1 час", "1h"), ("3 часа", "3h"), ("1 день", "1d"), ("2 дня", "2d")]
+        kb_rows = pairs([btn(l, a="remq", id=did, v=v) for l, v in opts])
+        kb_rows.append([btn("✍️ Своё время", a="remc", id=did)])
+        kb_rows.append([btn("⬅️ Назад", a="reminds", id=did)])
+        send(uid, "За сколько напомнить?", kb_rows)
+
+    elif a == "remq":
+        res = cmd_add_remind(uid, p["id"], p["v"])
+        send(uid, res, [[btn("⏰ К напоминаниям", a="reminds", id=p["id"])], [MENU_BTN]])
+
+    elif a == "remc":
+        states[uid] = {"step": "remind_custom", "id": p["id"]}
+        send(uid, "Напишите время, например: 45m, 3h, 2d", [[MENU_BTN]])
+
+    elif a == "unrem":
+        res = cmd_unremind(uid, p["id"])
+        send(uid, res, [[btn("⏰ К напоминаниям", a="reminds", id=p["d"])], [MENU_BTN]])
+
+    # ---- предметы ----
+    elif a == "subjects":
+        send(uid, cmd_list_subjects(uid),
+             [[btn("➕ Добавить предмет", C.POSITIVE, a="addsubj")], [MENU_BTN]])
+
+    elif a == "addsubj":
+        states[uid] = {"step": "subj_name"}
+        send(uid, "Напишите название предмета:", [[MENU_BTN]])
+
+    elif a == "skip":
+        st = states.get(uid)
+        if st and st["step"] == "subj_code":
+            st.update(step="subj_teacher", code=None)
+            send(uid, "Напишите ФИО преподавателя или пропустите:",
+                 [[btn("Пропустить", a="skip")], [MENU_BTN]])
+        elif st and st["step"] == "subj_teacher":
+            states.pop(uid)
+            send(uid, cmd_add_subject(uid, st["name"], st.get("code"), None))
+
+    # ---- настройки ----
+    elif a == "settings":
+        screen_settings(uid)
+
+    elif a == "notify":
+        send(uid, cmd_set_settings(uid, "notify", p["v"]), [[btn("⚙️ Настройки", a="settings")], [MENU_BTN]])
+
+    elif a == "interval":
+        opts = [("1 час", "1h"), ("6 часов", "6h"), ("12 часов", "12h"), ("1 день", "1d"), ("2 дня", "2d")]
+        kb_rows = pairs([btn(l, a="intq", v=v) for l, v in opts], 3)
+        kb_rows.append([btn("✍️ Своё значение", a="intc")])
+        kb_rows.append([btn("⬅️ Назад", a="settings")])
+        send(uid, "Стандартный интервал напоминаний для новых дедлайнов:", kb_rows)
+
+    elif a == "intq":
+        send(uid, cmd_set_settings(uid, "interval", p["v"]), [[btn("⚙️ Настройки", a="settings")], [MENU_BTN]])
+
+    elif a == "intc":
+        states[uid] = {"step": "interval_custom"}
+        send(uid, "Напишите интервал, например: 12h, 1d, 30m", [[MENU_BTN]])
+
+    elif a == "tz":
+        states[uid] = {"step": "timezone"}
+        send(uid, "Напишите часовой пояс, например: Asia/Tomsk", [[MENU_BTN]])
+
+    elif a == "group":
+        states[uid] = {"step": "group_fac"}
+        send(uid, "Напишите название факультета (например: Информатики):", [[MENU_BTN]])
+
+    else:
+        send(uid, "Главное меню:")
+
+
+# ============================================================
+# ОБРАБОТКА ТЕКСТА (когда бот ждёт ввод)
+# ============================================================
+def handle_state(uid, text):
+    st = states[uid]
+    step = st["step"]
+
+    if step == "add_date":
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            send(uid, "⚠️ Неверный формат. Нужен ГГГГ-ММ-ДД, например 2026-12-15:", [[MENU_BTN]])
+            return
+        st.update(step="add_title", date=text)
+        send(uid, "Теперь напишите название дедлайна:", [[MENU_BTN]])
+
+    elif step == "add_title":
+        states.pop(uid)
+        send(uid, cmd_add_deadline(uid, st["code"], st["date"], text))
+
+    elif step == "edit_value":
+        states.pop(uid)
+        send(uid, cmd_edit_deadline(uid, st["id"], st["field"], text),
+             [[btn("⬅️ К дедлайну", a="dl", id=st["id"])], [MENU_BTN]])
+
+    elif step == "remind_custom":
+        states.pop(uid)
+        send(uid, cmd_add_remind(uid, st["id"], text),
+             [[btn("⏰ К напоминаниям", a="reminds", id=st["id"])], [MENU_BTN]])
+
+    elif step == "subj_name":
+        st.update(step="subj_code", name=text)
+        send(uid, "Напишите код предмета (например: MATH) или пропустите:",
+             [[btn("Пропустить", a="skip")], [MENU_BTN]])
+
+    elif step == "subj_code":
+        st.update(step="subj_teacher", code=text)
+        send(uid, "Напишите ФИО преподавателя или пропустите:",
+             [[btn("Пропустить", a="skip")], [MENU_BTN]])
+
+    elif step == "subj_teacher":
+        states.pop(uid)
+        send(uid, cmd_add_subject(uid, st["name"], st.get("code"), text))
+
+    elif step == "interval_custom":
+        states.pop(uid)
+        send(uid, cmd_set_settings(uid, "interval", text))
+
+    elif step == "timezone":
+        states.pop(uid)
+        try:
+            res = cmd_set_settings(uid, "timezone", text)
+        except Exception:
+            res = "⚠️ Не удалось сохранить часовой пояс (в user_settings нет колонки timezone)."
+        send(uid, res)
+
+    elif step == "group_fac":
+        st.update(step="group_name", fac=text)
+        send(uid, "Теперь напишите название группы (например: ИВТ-21):", [[MENU_BTN]])
+
+    elif step == "group_name":
+        states.pop(uid)
+        send(uid, cmd_group(uid, st["fac"], text))
+
+
+# ============================================================
+# ГЛАВНЫЙ ЦИКЛ
+# ============================================================
+print("🚀 Бот с кнопками запущен!")
+
+for event in longpoll.listen():
+    if event.type != VkBotEventType.MESSAGE_NEW:
+        continue
+
+    msg = event.message
+    uid = msg.from_id
+    text = (msg.text or "").strip()
+    raw_payload = msg.get("payload")
+    payload = json.loads(raw_payload) if raw_payload else None
+
+    try:
+        # регистрация пользователя при первом контакте
+        if uid not in known:
+            cmd_start(uid)
+            known.add(uid)
+            if not payload:
+                send(uid, "👋 Привет! Я бот-планировщик дедлайнов.\n"
+                          "Для начала укажите вашу учебную группу 👇",
+                     [[btn("🎓 Указать группу", C.POSITIVE, a="group")], [MENU_BTN]])
+                continue
+
+        if payload:
+            handle_payload(uid, payload)
+        elif uid in states:
+            handle_state(uid, text)
+        else:
+            send(uid, "Выберите действие на кнопках 👇")
+
+    except Exception as e:
+        states.pop(uid, None)
+        print(f"Ошибка: {e}")
+        send(uid, "⚠️ Что-то пошло не так. Попробуйте ещё раз.")
